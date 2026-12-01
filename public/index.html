@@ -964,11 +964,12 @@
 
   let authHeaders = {};
   let appState = { channels: [], posts: [], presets: [], botUsername: '' };
-  let cachedBotToken = ''; // Eliminates 1 network round-trip on direct upload
+  let cachedBotToken = '';
+  let cachedAdminId = '';
   let selectedChannelIds = new Set();
   let postButtons = [];
   let editingBtnIndex = -1;
-  let attachedMedia = null;
+  let attachedMediaMeta = null;
   let attachedMediaBlob = null;
   let currentPostFilter = 'published';
   let editingPostId = null;
@@ -978,7 +979,7 @@
   let activeModalId = null;
   let initialLoadDone = false;
 
-  const STATE_CACHE_KEY = 'post_studio_cached_state_v1';
+  const STATE_CACHE_KEY = 'post_studio_cached_state_v2';
 
   function haptic(type = 'light') {
     try {
@@ -1018,7 +1019,6 @@
     document.getElementById('scheduleClock').value = `${hh}:${min}`;
   }
 
-  // --- Floating Keyboard-Dismiss Pill (Mobile Only, sits right above keyboard) ---
   function syncViewportState() {
     const ae = document.activeElement;
     const isTextInput = ae && (
@@ -1097,7 +1097,6 @@
     }
   });
 
-  // --- Native Telegram BackButton vs Close Sync ---
   function syncTelegramNavigation() {
     if (!isTelegramApp || !tg.BackButton) return;
     if (activeModalId || activeTab !== 'Create') {
@@ -1126,6 +1125,7 @@
       if (cached && Array.isArray(cached.channels)) {
         appState = cached;
         if (cached.uploadToken) cachedBotToken = cached.uploadToken;
+        if (cached.adminId) cachedAdminId = String(cached.adminId);
         renderChannels();
         renderLiveButtons();
         renderPosts();
@@ -1161,7 +1161,7 @@
 
       const hadCache = hydrateFromCache();
       await loadState(hadCache, !hadCache);
-      prefetchUploadToken(); // Warm up upload token in background (eliminates 1 round-trip)
+      ensureUploadCredentials();
     } else {
       document.getElementById('modeBadge').textContent = 'Web Browser';
       document.getElementById('webChannelAddWrap').classList.remove('hidden');
@@ -1172,7 +1172,7 @@
         const hadCache = hydrateFromCache();
         const ok = await loadState(true, !hadCache);
         if (ok) {
-          prefetchUploadToken();
+          ensureUploadCredentials();
           return;
         }
         document.getElementById('appRoot').classList.add('hidden');
@@ -1181,14 +1181,15 @@
     }
   }
 
-  async function prefetchUploadToken() {
-    if (cachedBotToken) return;
-    try {
-      const tokenRes = await apiCall('get_upload_token');
-      if (tokenRes.ok && tokenRes.token) {
-        cachedBotToken = tokenRes.token;
-      }
-    } catch (e) {}
+  async function ensureUploadCredentials() {
+    if (cachedBotToken && cachedAdminId) return { token: cachedBotToken, adminId: cachedAdminId };
+    const tokenRes = await apiCall('get_upload_token');
+    if (!tokenRes.ok || !tokenRes.token) {
+      throw new Error(tokenRes.error || 'Auth failed');
+    }
+    cachedBotToken = tokenRes.token;
+    if (tokenRes.adminId) cachedAdminId = String(tokenRes.adminId);
+    return { token: cachedBotToken, adminId: cachedAdminId };
   }
 
   async function submitPin() {
@@ -1200,7 +1201,7 @@
     const ok = await loadState(true, true);
     if (ok) {
       localStorage.setItem('studio_admin_pin', pin);
-      prefetchUploadToken();
+      ensureUploadCredentials();
     } else {
       document.getElementById('appRoot').classList.add('hidden');
       document.getElementById('pinScreen').classList.remove('hidden');
@@ -1226,6 +1227,7 @@
       }
       appState = data;
       if (data.uploadToken) cachedBotToken = data.uploadToken;
+      if (data.adminId) cachedAdminId = String(data.adminId);
       try { localStorage.setItem(STATE_CACHE_KEY, JSON.stringify(data)); } catch (e) {}
 
       renderChannels();
@@ -1460,7 +1462,7 @@
       .replace(/\n/g, '<br>');
   }
 
-  // --- Shared Media Loader (Stores File/Blob for Direct Telegram Upload + DataURL for Schedule) ---
+  // --- Shared Media Loader (Supports up to 45MB Video & 10MB Image) ---
   function loadMediaFile(file) {
     if (!file) return;
     const isVideo = file.type.startsWith('video/');
@@ -1475,26 +1477,11 @@
 
     haptic('light');
     attachedMediaBlob = file;
-    const fileName = file.name || (isVideo ? 'pasted_video.mp4' : 'pasted_image.png');
+    attachedMediaMeta = {
+      type: isVideo ? 'video' : 'photo',
+      name: file.name || (isVideo ? 'video.mp4' : 'image.png')
+    };
     const objUrl = URL.createObjectURL(file);
-
-    if (file.size <= 3.8 * 1024 * 1024) {
-      const reader = new FileReader();
-      reader.onload = () => {
-        attachedMedia = {
-          dataUrl: reader.result,
-          type: isVideo ? 'video' : 'photo',
-          name: fileName
-        };
-      };
-      reader.readAsDataURL(file);
-    } else {
-      attachedMedia = {
-        dataUrl: null,
-        type: isVideo ? 'video' : 'photo',
-        name: fileName
-      };
-    }
 
     const wrap = document.getElementById('mediaPreviewWrap');
     wrap.classList.remove('hidden', 'tall-stage', 'wide-stage');
@@ -1531,7 +1518,7 @@
 
   function clearMedia() {
     haptic('light');
-    attachedMedia = null;
+    attachedMediaMeta = null;
     attachedMediaBlob = null;
     document.getElementById('mediaInput').value = '';
     const wrap = document.getElementById('mediaPreviewWrap');
@@ -1720,7 +1707,7 @@
     return {
       channel_ids: Array.from(selectedChannelIds),
       text: htmlText,
-      media: attachedMedia,
+      media: null,
       buttons: postButtons,
       publish_mode: publishMode,
       schedule_time: combinedSchedule,
@@ -1732,6 +1719,56 @@
     };
   }
 
+  // Pre-Upload Media directly to Telegram Cloud to obtain permanent file_id for Scheduled Posts
+  async function cacheMediaFileIdForSchedule() {
+    const { token: botToken, adminId } = await ensureUploadCredentials();
+    if (!adminId) throw new Error('Admin ID not available');
+
+    const isVideo = attachedMediaBlob.type.startsWith('video/');
+    const endpoint = isVideo ? 'sendVideo' : 'sendPhoto';
+    const fieldName = isVideo ? 'video' : 'photo';
+
+    const fd = new FormData();
+    fd.append('chat_id', adminId);
+    fd.append(fieldName, attachedMediaBlob, attachedMediaMeta?.name || (isVideo ? 'video.mp4' : 'image.png'));
+    fd.append('caption', '⏳ Caching media for scheduled post...');
+    fd.append('disable_notification', 'true');
+
+    const tgRes = await fetch(`https://api.telegram.org/bot${botToken}/${endpoint}`, {
+      method: 'POST',
+      body: fd
+    });
+    const tgJson = await tgRes.json();
+    if (!tgJson.ok) {
+      throw new Error(tgJson.description || 'Media upload failed');
+    }
+
+    let fileId = null;
+    if (isVideo && tgJson.result?.video?.file_id) {
+      fileId = tgJson.result.video.file_id;
+    } else if (!isVideo && Array.isArray(tgJson.result?.photo)) {
+      fileId = tgJson.result.photo[tgJson.result.photo.length - 1].file_id;
+    }
+
+    // Immediately clean up temporary message from Admin's private chat
+    const tempMsgId = tgJson.result?.message_id;
+    if (tempMsgId) {
+      fetch(`https://api.telegram.org/bot${botToken}/deleteMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: adminId, message_id: tempMsgId })
+      }).catch(() => {});
+    }
+
+    if (!fileId) throw new Error('Could not obtain Telegram file_id');
+
+    return {
+      file_id: fileId,
+      type: isVideo ? 'video' : 'photo',
+      name: attachedMediaMeta?.name || (isVideo ? 'video.mp4' : 'image.png')
+    };
+  }
+
   async function savePost() {
     const payload = collectPostPayload();
     if (!payload.text.trim() && !attachedMediaBlob) {
@@ -1739,18 +1776,26 @@
       showToast('Write text or attach media first');
       return;
     }
-    const res = await apiCall('save_draft', payload);
-    if (res.ok) {
-      haptic('success');
-      showToast('Draft saved');
-      await loadState(true);
-    } else {
+    try {
+      if (attachedMediaBlob) {
+        showToast('Saving media...');
+        payload.media = await cacheMediaFileIdForSchedule();
+      }
+      const res = await apiCall('save_draft', payload);
+      if (res.ok) {
+        haptic('success');
+        showToast('Draft saved');
+        await loadState(true);
+      } else {
+        haptic('error');
+        showToast(res.error || 'Failed');
+      }
+    } catch (e) {
       haptic('error');
-      showToast(res.error || 'Failed');
+      showToast(e.message || 'Failed to save draft');
     }
   }
 
-  // --- Helper: Pin Message in Background ---
   function pinMessageAsync(botToken, chatId, messageId) {
     return fetch(`https://api.telegram.org/bot${botToken}/pinChatMessage`, {
       method: 'POST',
@@ -1759,25 +1804,14 @@
     }).catch(() => {});
   }
 
-  // --- 1 Round-Trip Reduced + Parallel Channel Sending ---
+  // --- Direct Browser-to-Telegram Parallel Publishing ---
   async function publishDirectToTelegram(payload) {
-    // Use cached token immediately (0 extra round-trips), fallback to fetch if empty
-    let botToken = cachedBotToken;
-    if (!botToken) {
-      const tokenRes = await apiCall('get_upload_token');
-      if (!tokenRes.ok || !tokenRes.token) {
-        throw new Error(tokenRes.error || 'Auth failed');
-      }
-      botToken = tokenRes.token;
-      cachedBotToken = botToken;
-    }
-
+    const { token: botToken } = await ensureUploadCredentials();
     const replyMarkup = buildReplyMarkupObject(payload.buttons);
     const channelIds = payload.channel_ids;
     const sentMessages = [];
     const pinPromises = [];
 
-    // CASE A: Text-Only Direct Parallel Send to all channels at once
     if (!attachedMediaBlob) {
       const results = await Promise.all(
         channelIds.map(async (cid) => {
@@ -1808,7 +1842,6 @@
         }
       }
     } else {
-      // CASE B: Media Post -> Upload once to 1st channel, then Parallel file_id broadcast to remaining channels
       const isVideo = attachedMediaBlob.type.startsWith('video/');
       const endpoint = isVideo ? 'sendVideo' : 'sendPhoto';
       const fieldName = isVideo ? 'video' : 'photo';
@@ -1816,7 +1849,7 @@
       const [firstCid, ...restCids] = channelIds;
       const fd = new FormData();
       fd.append('chat_id', firstCid);
-      fd.append(fieldName, attachedMediaBlob, attachedMedia.name || (isVideo ? 'video.mp4' : 'image.png'));
+      fd.append(fieldName, attachedMediaBlob, attachedMediaMeta?.name || (isVideo ? 'video.mp4' : 'image.png'));
       if (payload.text) fd.append('caption', payload.text);
       fd.append('parse_mode', 'HTML');
       if (isVideo) fd.append('supports_streaming', 'true');
@@ -1839,7 +1872,6 @@
         if (payload.pin) pinPromises.push(pinMessageAsync(botToken, firstCid, firstMsgId));
       }
 
-      // Extract Telegram file_id for instant parallel delivery to all other selected channels
       let reusedFileId = null;
       if (isVideo && firstJson.result?.video?.file_id) {
         reusedFileId = firstJson.result.video.file_id;
@@ -1883,7 +1915,6 @@
 
     if (pinPromises.length > 0) await Promise.all(pinPromises);
 
-    // Save history record in background without blocking UI completion
     apiCall('record_published', {
       channel_ids: channelIds,
       sent_messages: sentMessages,
@@ -1911,23 +1942,22 @@
       showToast('Select date & time');
       return;
     }
-    if (payload.publish_mode === 'schedule' && attachedMediaBlob && !payload.media?.dataUrl) {
-      haptic('error');
-      showToast('Scheduled media must be under 3.8MB');
-      return;
-    }
 
     haptic('medium');
     const btn = document.getElementById('publishBtn');
     btn.disabled = true;
-    btn.textContent = 'Sending...';
+    btn.textContent = payload.publish_mode === 'schedule' ? 'Scheduling...' : 'Sending...';
 
     try {
       if (payload.publish_mode === 'now') {
         await publishDirectToTelegram(payload);
       } else {
+        // Pre-upload media directly to Telegram to get permanent file_id (supports up to 45MB!)
+        if (attachedMediaBlob) {
+          payload.media = await cacheMediaFileIdForSchedule();
+        }
         const res = await apiCall('publish_post', payload);
-        if (!res.ok) throw new Error(res.error || 'Publish failed');
+        if (!res.ok) throw new Error(res.error || 'Schedule failed');
         await loadState(true);
       }
 
@@ -1993,12 +2023,14 @@
         `;
       }
 
+      const mediaTag = p.media || p.has_media ? `<span style="color:#64b5f6; font-weight:600;">[Media] </span>` : '';
+
       card.innerHTML = `
         <div class="post-meta">
           <span>${escapeHtml(chNames)}${repBadge}</span>
           <span>${escapeHtml(dateLabel)}</span>
         </div>
-        <div class="post-text">${telegramHtmlToEditorHtml(p.text) || '[Media Post]'}</div>
+        <div class="post-text">${mediaTag}${telegramHtmlToEditorHtml(p.text) || ''}</div>
         <div class="post-actions">${actionsHtml}</div>
       `;
       frag.appendChild(card);
