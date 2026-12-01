@@ -248,7 +248,7 @@ function buildStudioKeyboard(buttons) {
 async function processStudioCronTasks(db) {
   const { slIsoMinute } = getSLDateTime();
 
-  // 1. Publish Due Scheduled Studio Posts
+  // 1. Publish Due Scheduled Studio Posts (Supports both file_id & dataUrl media)
   const duePosts = await db.collection('studio_posts').find({
     status: 'scheduled',
     schedule_time: { $lte: slIsoMinute }
@@ -263,29 +263,35 @@ async function processStudioCronTasks(db) {
       ...(kb || {})
     };
 
+    const hasMedia = Boolean(post.media && (post.media.file_id || post.media.dataUrl));
+    const mediaSource = hasMedia
+      ? (post.media.file_id
+          ? post.media.file_id
+          : {
+              source: Buffer.from(post.media.dataUrl.split(',')[1], 'base64'),
+              filename: post.media.name || 'media'
+            })
+      : null;
+
     const sentMessages = [];
     for (const cid of post.channel_ids || []) {
       try {
         let sentMsg;
-        if (post.media && post.media.dataUrl) {
-          const base64Data = post.media.dataUrl.split(',')[1];
-          const buffer = Buffer.from(base64Data, 'base64');
-          const source = { source: buffer, filename: post.media.name || 'media' };
-
+        if (hasMedia && mediaSource) {
           if (post.media.type === 'video') {
-            sentMsg = await bot.telegram.sendVideo(cid, source, {
+            sentMsg = await bot.telegram.sendVideo(cid, mediaSource, {
               caption: post.text || '',
               supports_streaming: true,
               ...extra
             });
           } else {
-            sentMsg = await bot.telegram.sendPhoto(cid, source, {
+            sentMsg = await bot.telegram.sendPhoto(cid, mediaSource, {
               caption: post.text || '',
               ...extra
             });
           }
         } else {
-          sentMsg = await bot.telegram.sendMessage(cid, post.text, {
+          sentMsg = await bot.telegram.sendMessage(cid, post.text || '', {
             disable_web_page_preview: false,
             ...extra
           });
@@ -313,13 +319,13 @@ async function processStudioCronTasks(db) {
         channel_titles: post.channel_titles || [],
         sent_messages: sentMessages,
         text: post.text || '',
-        has_media: Boolean(post.media),
+        has_media: hasMedia,
         buttons: post.buttons || [],
         delete_at: deleteAt,
         created_at: slIsoMinute.replace('T', ' ')
       });
 
-      // Advance schedule to next day/week
+      // Advance schedule to next day/week (file_id stays valid for future repeats!)
       const nextTime = computeNextScheduleTime(post.schedule_time, repeatMode);
       await db.collection('studio_posts').updateOne(
         { _id: post._id },
@@ -332,7 +338,7 @@ async function processStudioCronTasks(db) {
           $set: {
             status: 'published',
             sent_messages: sentMessages,
-            has_media: Boolean(post.media),
+            has_media: hasMedia,
             delete_at: deleteAt
           },
           $unset: { media: '' }
