@@ -103,10 +103,13 @@ async function sendToSingleChannel(chatId, post) {
   };
 
   let sentMsg;
-  if (post.media && post.media.dataUrl) {
-    const base64Data = post.media.dataUrl.split(',')[1];
-    const buffer = Buffer.from(base64Data, 'base64');
-    const source = { source: buffer, filename: post.media.name || 'media' };
+  if (post.media && (post.media.file_id || post.media.dataUrl)) {
+    const source = post.media.file_id
+      ? post.media.file_id
+      : {
+          source: Buffer.from(post.media.dataUrl.split(',')[1], 'base64'),
+          filename: post.media.name || 'media'
+        };
 
     if (post.media.type === 'video') {
       sentMsg = await bot.telegram.sendVideo(chatId, source, {
@@ -152,7 +155,6 @@ module.exports = async (req, res) => {
       const me = await bot.telegram.getMe().catch(() => ({ username: '' }));
       const rawChannels = await db.collection('studio_channels').find({}).sort({ added_at: -1 }).toArray();
 
-      // Auto-refresh live subscriber count & title for every connected channel
       const channels = await Promise.all(
         rawChannels.map(async (ch) => {
           try {
@@ -182,19 +184,18 @@ module.exports = async (req, res) => {
       return res.status(200).json({
         ok: true,
         botUsername: me.username || '',
-        uploadToken: BOT_TOKEN, // Cached on client for 0-roundtrip direct upload
+        uploadToken: BOT_TOKEN,
+        adminId: ADMIN_ID,
         channels,
         posts,
         presets
       });
     }
 
-    // Fallback token endpoint if client cache was cleared
     if (action === 'get_upload_token') {
-      return res.status(200).json({ ok: true, token: BOT_TOKEN });
+      return res.status(200).json({ ok: true, token: BOT_TOKEN, adminId: ADMIN_ID });
     }
 
-    // Records already-published Direct Browser->Telegram post into MongoDB history
     if (action === 'record_published') {
       const channelIds = (body.channel_ids || []).map(String);
       const channels = await db.collection('studio_channels').find({
@@ -312,6 +313,7 @@ module.exports = async (req, res) => {
         channel_ids: (body.channel_ids || []).map(String),
         channel_titles: channels.map(c => c.title),
         text: body.text || '',
+        media: body.media || null,
         buttons: body.buttons || [],
         auto_delete_hours: Number(body.auto_delete_hours || 0),
         silent: Boolean(body.silent),
