@@ -1494,11 +1494,8 @@
       let inner = '';
       node.childNodes.forEach(child => { inner += walk(child); });
 
-      if (tag === 'br') return '
-';
-      if (tag === 'div' || tag === 'p') return (inner ? '
-' + inner : '
-');
+      if (tag === 'br') return '\n';
+      if (tag === 'div' || tag === 'p') return (inner ? '\n' + inner : '\n');
       if (tag === 'b' || tag === 'strong') return `<b>${inner}</b>`;
       if (tag === 'i' || tag === 'em') return `<i>${inner}</i>`;
       if (tag === 'u') return `<u>${inner}</u>`;
@@ -1516,11 +1513,7 @@
 
     let out = '';
     editorEl.childNodes.forEach(c => { out += walk(c); });
-    return out.replace(/^
-+/, '').replace(/
-{3,}/g, '
-
-').trim();
+    return out.replace(/^\n+/, '').replace(/\n{3,}/g, '\n\n').trim();
   }
 
   function telegramHtmlToEditorHtml(tgHtml) {
@@ -1528,8 +1521,7 @@
     return tgHtml
       .replace(/<tg-spoiler>/g, '<span class="tg-spoiler-span">')
       .replace(/<\/tg-spoiler>/g, '</span>')
-      .replace(/
-/g, '<br>');
+      .replace(/\n/g, '<br>');
   }
 
   // --- Multi-Media Loader (Supports 1 to 10 Photos & Videos) ---
@@ -1607,7 +1599,6 @@
       return;
     }
 
-    // Single Media Item -> Classic single bubble stage
     if (mediaItems.length === 1) {
       banner.classList.add('hidden');
       const item = mediaItems[0];
@@ -1639,7 +1630,6 @@
       return;
     }
 
-    // 2 to 10 Media Items -> Album Grid Preview + Split Info Banner
     wrap.className = 'bubble-media-slot';
     const countClass = mediaItems.length === 3 ? ' count-3' : '';
     const cellsHtml = mediaItems.map((m, idx) => {
@@ -1896,7 +1886,6 @@
       return [{ file_id: fileId, type: item.type, name: item.name }];
     }
 
-    // 2 to 10 items -> sendMediaGroup to Admin chat, extract all file_ids, then clean up
     const fd = new FormData();
     fd.append('chat_id', adminId);
     fd.append('disable_notification', 'true');
@@ -1985,7 +1974,6 @@
     const sentMessages = [];
     const pinPromises = [];
 
-    // CASE 1: Text-Only -> Parallel sendMessage
     if (mediaItems.length === 0) {
       const results = await Promise.all(
         channelIds.map(async (cid) => {
@@ -2015,9 +2003,7 @@
           if (payload.pin) pinPromises.push(pinMessageAsync(botToken, r.cid, r.msgId));
         }
       }
-    }
-    // CASE 2: Single Media File -> Media + Caption + Inline Buttons in 1 message bubble
-    else if (mediaItems.length === 1) {
+    } else if (mediaItems.length === 1) {
       const item = mediaItems[0];
       const endpoint = item.type === 'video' ? 'sendVideo' : 'sendPhoto';
       const [firstCid, ...restCids] = channelIds;
@@ -2078,13 +2064,10 @@
           }
         }
       }
-    }
-    // CASE 3: Multi-Media (2-10 Photos/Videos) -> Album First, then Text + Inline Buttons right below!
-    else {
+    } else {
       const [firstCid, ...restCids] = channelIds;
       const hasFollowupTextOrBtns = Boolean(payload.text.trim() || replyMarkup);
 
-      // 3A. Upload Album to 1st Channel
       const fd = new FormData();
       fd.append('chat_id', firstCid);
       if (payload.silent) fd.append('disable_notification', 'true');
@@ -2127,7 +2110,6 @@
         }
       }
 
-      // Send Text + Inline Buttons right underneath the album on 1st Channel
       if (hasFollowupTextOrBtns) {
         const txtBody = {
           chat_id: firstCid,
@@ -2152,7 +2134,6 @@
         pinPromises.push(pinMessageAsync(botToken, firstCid, albumJson.result[0].message_id));
       }
 
-      // 3B. Parallel Broadcast Album + Text/Buttons to all remaining channels using cached file_ids
       if (restCids.length > 0 && reusedMediaGroup.length > 0) {
         await Promise.all(
           restCids.map(async (cid) => {
@@ -2380,7 +2361,7 @@
     return String(str || '').replace(/[&<>"']/g, m => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[m]));
   }
   function escapeAttr(str) {
-    return String(str || '').replace(/"/g, '&quot;').replace(/'/g, "\'");
+    return String(str || '').replace(/"/g, '&quot;').replace(/'/g, "\\'");
   }
 
   initApp();
