@@ -62,7 +62,6 @@ function getSLDateTime() {
   };
 }
 
-// Advance schedule_time ("YYYY-MM-DDTHH:MM") by 1 day or 7 days
 function computeNextScheduleTime(isoStr, repeatMode) {
   const [datePart, timePart] = String(isoStr).split('T');
   const [y, m, d] = datePart.split('-').map(Number);
@@ -104,7 +103,6 @@ async function getConfig(db) {
   return cfg;
 }
 
-// --- Get Caption & Entities Based on Media Type ---
 function getCaptionPayload(cfg, itemType) {
   const isMotion = itemType === 'video' || itemType === 'animation';
   if (isMotion) {
@@ -125,7 +123,6 @@ function getCaptionPayload(cfg, itemType) {
   };
 }
 
-// --- Pick Next Item Following Photo -> Video/GIF -> Photo Alternation ---
 async function pickNextAlternatingItem(db, cfg) {
   const lastType = cfg.last_posted_media_type || 'video';
   const preferredGroup = lastType === 'photo' ? 'motion' : 'photo';
@@ -153,7 +150,6 @@ async function pickNextAlternatingItem(db, cfg) {
   return item;
 }
 
-// --- Publish Single Next Valid Item from Queue ---
 async function publishNextQueueItem(db, cfg) {
   if (!TARGET_CHANNEL_ID) {
     return { status: 'error', reason: 'Missing TARGET_CHANNEL_ID' };
@@ -218,7 +214,7 @@ async function publishNextQueueItem(db, cfg) {
   }
 }
 
-// --- Studio Mini App Cron Processor (Single Media, Multi-Media Album + Separate Text/Buttons, Repeat & Auto-Delete) ---
+// --- Studio Mini App Cron Processor (Supports Multi-Media Albums + Text/Buttons, Single Media & Text) ---
 function buildStudioKeyboard(buttons) {
   if (!Array.isArray(buttons) || buttons.length === 0) return undefined;
   const rows = [];
@@ -248,7 +244,6 @@ function buildStudioKeyboard(buttons) {
 async function processStudioCronTasks(db) {
   const { slIsoMinute } = getSLDateTime();
 
-  // 1. Publish Due Scheduled Studio Posts
   const duePosts = await db.collection('studio_posts').find({
     status: 'scheduled',
     schedule_time: { $lte: slIsoMinute }
@@ -263,71 +258,54 @@ async function processStudioCronTasks(db) {
       ...(kb || {})
     };
 
-    const isAlbum = Array.isArray(post.media_group) && post.media_group.length > 1;
-    const hasSingleMedia = !isAlbum && Boolean(post.media && (post.media.file_id || post.media.dataUrl));
-
-    const singleMediaSource = hasSingleMedia
-      ? (post.media.file_id
-          ? post.media.file_id
-          : {
-              source: Buffer.from(post.media.dataUrl.split(',')[1], 'base64'),
-              filename: post.media.name || 'media'
-            })
-      : null;
-
-    const albumMediaList = isAlbum
-      ? post.media_group.map(m => ({
-          type: m.type === 'video' ? 'video' : 'photo',
-          media: m.file_id,
-          ...(m.type === 'video' ? { supports_streaming: true } : {})
-        }))
-      : null;
+    const group = Array.isArray(post.media_group) && post.media_group.length > 0
+      ? post.media_group
+      : (post.media ? [post.media] : []);
 
     const sentMessages = [];
     for (const cid of post.channel_ids || []) {
       try {
-        if (isAlbum && albumMediaList) {
-          // Send Album first, then Text + Buttons message right below
-          const albumMsgs = await bot.telegram.sendMediaGroup(cid, albumMediaList, {
+        if (group.length > 1) {
+          // 1. Send Album First
+          const mediaList = group.map(m => ({
+            type: m.type === 'video' ? 'video' : 'photo',
+            media: m.file_id,
+            ...(m.type === 'video' ? { supports_streaming: true } : {})
+          }));
+
+          const albumMsgs = await bot.telegram.sendMediaGroup(cid, mediaList, {
             disable_notification: Boolean(post.silent),
             protect_content: Boolean(post.protect)
           });
-          for (const am of albumMsgs || []) {
-            if (am.message_id) {
-              sentMessages.push({ chat_id: cid, message_id: am.message_id, is_album_item: true });
-            }
+          for (const m of albumMsgs || []) {
+            if (m?.message_id) sentMessages.push({ chat_id: cid, message_id: m.message_id, is_media: true });
           }
 
+          // 2. Send Text + Inline Buttons right below the Album
           if ((post.text && post.text.trim()) || kb) {
-            const textMsg = await bot.telegram.sendMessage(
-              cid,
-              post.text && post.text.trim() ? post.text : '👇',
-              {
-                disable_web_page_preview: false,
-                ...extra
-              }
-            );
-            if (textMsg?.message_id) {
-              sentMessages.push({ chat_id: cid, message_id: textMsg.message_id, is_text: true });
+            const txtMsg = await bot.telegram.sendMessage(cid, post.text || '👇', {
+              disable_web_page_preview: false,
+              ...extra
+            });
+            if (txtMsg?.message_id) {
+              sentMessages.push({ chat_id: cid, message_id: txtMsg.message_id, is_media: false });
               if (post.pin) {
-                await bot.telegram.pinChatMessage(cid, textMsg.message_id, { disable_notification: true }).catch(() => {});
+                await bot.telegram.pinChatMessage(cid, txtMsg.message_id, { disable_notification: true }).catch(() => {});
               }
             }
+          } else if (post.pin && albumMsgs?.[0]?.message_id) {
+            await bot.telegram.pinChatMessage(cid, albumMsgs[0].message_id, { disable_notification: true }).catch(() => {});
           }
-        } else if (hasSingleMedia && singleMediaSource) {
-          let sentMsg;
-          if (post.media.type === 'video') {
-            sentMsg = await bot.telegram.sendVideo(cid, singleMediaSource, {
-              caption: post.text || '',
-              supports_streaming: true,
-              ...extra
-            });
-          } else {
-            sentMsg = await bot.telegram.sendPhoto(cid, singleMediaSource, {
-              caption: post.text || '',
-              ...extra
-            });
-          }
+        } else if (group.length === 1) {
+          const m = group[0];
+          const source = m.file_id
+            ? m.file_id
+            : { source: Buffer.from(m.dataUrl.split(',')[1], 'base64'), filename: m.name || 'media' };
+
+          const sentMsg = m.type === 'video'
+            ? await bot.telegram.sendVideo(cid, source, { caption: post.text || '', supports_streaming: true, ...extra })
+            : await bot.telegram.sendPhoto(cid, source, { caption: post.text || '', ...extra });
+
           if (sentMsg?.message_id) {
             sentMessages.push({ chat_id: cid, message_id: sentMsg.message_id, is_media: true });
             if (post.pin) {
@@ -340,7 +318,7 @@ async function processStudioCronTasks(db) {
             ...extra
           });
           if (sentMsg?.message_id) {
-            sentMessages.push({ chat_id: cid, message_id: sentMsg.message_id, is_text: true });
+            sentMessages.push({ chat_id: cid, message_id: sentMsg.message_id, is_media: false });
             if (post.pin) {
               await bot.telegram.pinChatMessage(cid, sentMsg.message_id, { disable_notification: true }).catch(() => {});
             }
@@ -361,8 +339,8 @@ async function processStudioCronTasks(db) {
         channel_titles: post.channel_titles || [],
         sent_messages: sentMessages,
         text: post.text || '',
-        has_media: hasSingleMedia,
-        is_album: isAlbum,
+        has_media: group.length === 1,
+        is_album: group.length > 1,
         buttons: post.buttons || [],
         delete_at: deleteAt,
         created_at: slIsoMinute.replace('T', ' ')
@@ -380,8 +358,8 @@ async function processStudioCronTasks(db) {
           $set: {
             status: 'published',
             sent_messages: sentMessages,
-            has_media: hasSingleMedia,
-            is_album: isAlbum,
+            has_media: group.length === 1,
+            is_album: group.length > 1,
             delete_at: deleteAt
           },
           $unset: { media: '', media_group: '' }
