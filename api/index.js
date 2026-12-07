@@ -218,7 +218,7 @@ async function publishNextQueueItem(db, cfg) {
   }
 }
 
-// --- Studio Mini App Cron Processor (Scheduled, Daily/Weekly Repeat & Auto-Delete) ---
+// --- Studio Mini App Cron Processor (Single Media, Multi-Media Album + Separate Text/Buttons, Repeat & Auto-Delete) ---
 function buildStudioKeyboard(buttons) {
   if (!Array.isArray(buttons) || buttons.length === 0) return undefined;
   const rows = [];
@@ -248,7 +248,7 @@ function buildStudioKeyboard(buttons) {
 async function processStudioCronTasks(db) {
   const { slIsoMinute } = getSLDateTime();
 
-  // 1. Publish Due Scheduled Studio Posts (Supports both file_id & dataUrl media)
+  // 1. Publish Due Scheduled Studio Posts
   const duePosts = await db.collection('studio_posts').find({
     status: 'scheduled',
     schedule_time: { $lte: slIsoMinute }
@@ -263,8 +263,10 @@ async function processStudioCronTasks(db) {
       ...(kb || {})
     };
 
-    const hasMedia = Boolean(post.media && (post.media.file_id || post.media.dataUrl));
-    const mediaSource = hasMedia
+    const isAlbum = Array.isArray(post.media_group) && post.media_group.length > 1;
+    const hasSingleMedia = !isAlbum && Boolean(post.media && (post.media.file_id || post.media.dataUrl));
+
+    const singleMediaSource = hasSingleMedia
       ? (post.media.file_id
           ? post.media.file_id
           : {
@@ -273,34 +275,75 @@ async function processStudioCronTasks(db) {
             })
       : null;
 
+    const albumMediaList = isAlbum
+      ? post.media_group.map(m => ({
+          type: m.type === 'video' ? 'video' : 'photo',
+          media: m.file_id,
+          ...(m.type === 'video' ? { supports_streaming: true } : {})
+        }))
+      : null;
+
     const sentMessages = [];
     for (const cid of post.channel_ids || []) {
       try {
-        let sentMsg;
-        if (hasMedia && mediaSource) {
+        if (isAlbum && albumMediaList) {
+          // Send Album first, then Text + Buttons message right below
+          const albumMsgs = await bot.telegram.sendMediaGroup(cid, albumMediaList, {
+            disable_notification: Boolean(post.silent),
+            protect_content: Boolean(post.protect)
+          });
+          for (const am of albumMsgs || []) {
+            if (am.message_id) {
+              sentMessages.push({ chat_id: cid, message_id: am.message_id, is_album_item: true });
+            }
+          }
+
+          if ((post.text && post.text.trim()) || kb) {
+            const textMsg = await bot.telegram.sendMessage(
+              cid,
+              post.text && post.text.trim() ? post.text : '👇',
+              {
+                disable_web_page_preview: false,
+                ...extra
+              }
+            );
+            if (textMsg?.message_id) {
+              sentMessages.push({ chat_id: cid, message_id: textMsg.message_id, is_text: true });
+              if (post.pin) {
+                await bot.telegram.pinChatMessage(cid, textMsg.message_id, { disable_notification: true }).catch(() => {});
+              }
+            }
+          }
+        } else if (hasSingleMedia && singleMediaSource) {
+          let sentMsg;
           if (post.media.type === 'video') {
-            sentMsg = await bot.telegram.sendVideo(cid, mediaSource, {
+            sentMsg = await bot.telegram.sendVideo(cid, singleMediaSource, {
               caption: post.text || '',
               supports_streaming: true,
               ...extra
             });
           } else {
-            sentMsg = await bot.telegram.sendPhoto(cid, mediaSource, {
+            sentMsg = await bot.telegram.sendPhoto(cid, singleMediaSource, {
               caption: post.text || '',
               ...extra
             });
           }
+          if (sentMsg?.message_id) {
+            sentMessages.push({ chat_id: cid, message_id: sentMsg.message_id, is_media: true });
+            if (post.pin) {
+              await bot.telegram.pinChatMessage(cid, sentMsg.message_id, { disable_notification: true }).catch(() => {});
+            }
+          }
         } else {
-          sentMsg = await bot.telegram.sendMessage(cid, post.text || '', {
+          const sentMsg = await bot.telegram.sendMessage(cid, post.text || '', {
             disable_web_page_preview: false,
             ...extra
           });
-        }
-
-        if (sentMsg?.message_id) {
-          sentMessages.push({ chat_id: cid, message_id: sentMsg.message_id });
-          if (post.pin) {
-            await bot.telegram.pinChatMessage(cid, sentMsg.message_id, { disable_notification: true }).catch(() => {});
+          if (sentMsg?.message_id) {
+            sentMessages.push({ chat_id: cid, message_id: sentMsg.message_id, is_text: true });
+            if (post.pin) {
+              await bot.telegram.pinChatMessage(cid, sentMsg.message_id, { disable_notification: true }).catch(() => {});
+            }
           }
         }
       } catch (e) {}
@@ -312,20 +355,19 @@ async function processStudioCronTasks(db) {
 
     const repeatMode = post.repeat_mode || 'none';
     if (repeatMode === 'daily' || repeatMode === 'weekly') {
-      // Save published record for history & auto-delete
       await db.collection('studio_posts').insertOne({
         status: 'published',
         channel_ids: post.channel_ids || [],
         channel_titles: post.channel_titles || [],
         sent_messages: sentMessages,
         text: post.text || '',
-        has_media: hasMedia,
+        has_media: hasSingleMedia,
+        is_album: isAlbum,
         buttons: post.buttons || [],
         delete_at: deleteAt,
         created_at: slIsoMinute.replace('T', ' ')
       });
 
-      // Advance schedule to next day/week (file_id stays valid for future repeats!)
       const nextTime = computeNextScheduleTime(post.schedule_time, repeatMode);
       await db.collection('studio_posts').updateOne(
         { _id: post._id },
@@ -338,10 +380,11 @@ async function processStudioCronTasks(db) {
           $set: {
             status: 'published',
             sent_messages: sentMessages,
-            has_media: hasMedia,
+            has_media: hasSingleMedia,
+            is_album: isAlbum,
             delete_at: deleteAt
           },
-          $unset: { media: '' }
+          $unset: { media: '', media_group: '' }
         }
       );
     }
