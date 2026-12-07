@@ -23,7 +23,6 @@ async function getDb() {
   return cachedDb;
 }
 
-// Sri Lanka Time Formatter (UTC +5:30) -> "YYYY-MM-DD HH:MM"
 function getSLNowString() {
   const slDate = new Date(Date.now() + 5.5 * 60 * 60 * 1000);
   const yyyy = slDate.getUTCFullYear();
@@ -103,10 +102,12 @@ async function sendToSingleChannel(chatId, post) {
   };
 
   const sentItems = [];
+  const group = Array.isArray(post.media_group) && post.media_group.length > 0
+    ? post.media_group
+    : (post.media ? [post.media] : []);
 
-  // Multi-Media Album (2..10 items) + Separate Text & Buttons message below
-  if (Array.isArray(post.media_group) && post.media_group.length > 1) {
-    const mediaList = post.media_group.map(m => ({
+  if (group.length > 1) {
+    const mediaList = group.map(m => ({
       type: m.type === 'video' ? 'video' : 'photo',
       media: m.file_id,
       ...(m.type === 'video' ? { supports_streaming: true } : {})
@@ -116,69 +117,51 @@ async function sendToSingleChannel(chatId, post) {
       disable_notification: Boolean(post.silent),
       protect_content: Boolean(post.protect)
     });
-
-    for (const am of albumMsgs || []) {
-      if (am.message_id) {
-        sentItems.push({ chat_id: chatId, message_id: am.message_id, is_album_item: true });
-      }
+    for (const m of albumMsgs || []) {
+      if (m?.message_id) sentItems.push({ chat_id: chatId, message_id: m.message_id, is_media: true });
     }
 
     if ((post.text && post.text.trim()) || kb) {
-      const textMsg = await bot.telegram.sendMessage(
-        chatId,
-        post.text && post.text.trim() ? post.text : '👇',
-        {
-          disable_web_page_preview: false,
-          ...extra
-        }
-      );
-      if (textMsg?.message_id) {
-        sentItems.push({ chat_id: chatId, message_id: textMsg.message_id, is_text: true });
+      const txtMsg = await bot.telegram.sendMessage(chatId, post.text || '👇', {
+        disable_web_page_preview: false,
+        ...extra
+      });
+      if (txtMsg?.message_id) {
+        sentItems.push({ chat_id: chatId, message_id: txtMsg.message_id, is_media: false });
         if (post.pin) {
-          await bot.telegram.pinChatMessage(chatId, textMsg.message_id, { disable_notification: true }).catch(() => {});
+          await bot.telegram.pinChatMessage(chatId, txtMsg.message_id, { disable_notification: true }).catch(() => {});
         }
       }
+    } else if (post.pin && albumMsgs?.[0]?.message_id) {
+      await bot.telegram.pinChatMessage(chatId, albumMsgs[0].message_id, { disable_notification: true }).catch(() => {});
     }
-    return sentItems;
-  }
+  } else if (group.length === 1) {
+    const m = group[0];
+    const source = m.file_id
+      ? m.file_id
+      : { source: Buffer.from(m.dataUrl.split(',')[1], 'base64'), filename: m.name || 'media' };
 
-  // Single Media or Text-Only Post
-  let sentMsg;
-  if (post.media && (post.media.file_id || post.media.dataUrl)) {
-    const source = post.media.file_id
-      ? post.media.file_id
-      : {
-          source: Buffer.from(post.media.dataUrl.split(',')[1], 'base64'),
-          filename: post.media.name || 'media'
-        };
+    const sentMsg = m.type === 'video'
+      ? await bot.telegram.sendVideo(chatId, source, { caption: post.text || '', supports_streaming: true, ...extra })
+      : await bot.telegram.sendPhoto(chatId, source, { caption: post.text || '', ...extra });
 
-    if (post.media.type === 'video') {
-      sentMsg = await bot.telegram.sendVideo(chatId, source, {
-        caption: post.text || '',
-        supports_streaming: true,
-        ...extra
-      });
-    } else {
-      sentMsg = await bot.telegram.sendPhoto(chatId, source, {
-        caption: post.text || '',
-        ...extra
-      });
-    }
     if (sentMsg?.message_id) {
       sentItems.push({ chat_id: chatId, message_id: sentMsg.message_id, is_media: true });
+      if (post.pin) {
+        await bot.telegram.pinChatMessage(chatId, sentMsg.message_id, { disable_notification: true }).catch(() => {});
+      }
     }
   } else {
-    sentMsg = await bot.telegram.sendMessage(chatId, post.text, {
+    const sentMsg = await bot.telegram.sendMessage(chatId, post.text || '', {
       disable_web_page_preview: false,
       ...extra
     });
     if (sentMsg?.message_id) {
-      sentItems.push({ chat_id: chatId, message_id: sentMsg.message_id, is_text: true });
+      sentItems.push({ chat_id: chatId, message_id: sentMsg.message_id, is_media: false });
+      if (post.pin) {
+        await bot.telegram.pinChatMessage(chatId, sentMsg.message_id, { disable_notification: true }).catch(() => {});
+      }
     }
-  }
-
-  if (post.pin && sentMsg?.message_id) {
-    await bot.telegram.pinChatMessage(chatId, sentMsg.message_id, { disable_notification: true }).catch(() => {});
   }
 
   return sentItems;
@@ -361,7 +344,6 @@ module.exports = async (req, res) => {
         channel_ids: (body.channel_ids || []).map(String),
         channel_titles: channels.map(c => c.title),
         text: body.text || '',
-        media: body.media || null,
         media_group: body.media_group || null,
         buttons: body.buttons || [],
         auto_delete_hours: Number(body.auto_delete_hours || 0),
@@ -386,7 +368,6 @@ module.exports = async (req, res) => {
           channel_ids: channelIds,
           channel_titles: channelTitles,
           text: body.text || '',
-          media: body.media || null,
           media_group: body.media_group || null,
           buttons: body.buttons || [],
           schedule_time: body.schedule_time,
@@ -406,6 +387,7 @@ module.exports = async (req, res) => {
         sentMessages.push(...items);
       }
 
+      const mCount = Array.isArray(body.media_group) ? body.media_group.length : (body.media ? 1 : 0);
       const deleteAt = Number(body.auto_delete_hours || 0) > 0
         ? new Date(Date.now() + Number(body.auto_delete_hours) * 3600 * 1000)
         : null;
@@ -416,8 +398,8 @@ module.exports = async (req, res) => {
         channel_titles: channelTitles,
         sent_messages: sentMessages,
         text: body.text || '',
-        has_media: Boolean(body.media),
-        is_album: Boolean(body.media_group && body.media_group.length > 1),
+        has_media: mCount === 1,
+        is_album: mCount > 1,
         buttons: body.buttons || [],
         delete_at: deleteAt,
         created_at: getSLNowString()
@@ -432,7 +414,9 @@ module.exports = async (req, res) => {
 
       const kb = buildInlineKeyboard(post.buttons);
       for (const m of post.sent_messages || []) {
-        if (m.is_album_item) continue; // Only edit the text/caption message
+        // For album posts, only edit the separate text+buttons message (where is_media === false)
+        if (post.is_album && m.is_media) continue;
+
         if (post.has_media && !post.is_album) {
           await bot.telegram.editMessageCaption(m.chat_id, m.message_id, undefined, body.text, {
             parse_mode: 'HTML',
